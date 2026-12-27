@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# adb-recon launcher (Linux / macOS / Git-Bash)
+# Prefers a built binary in dist/, else runs the Python package.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -x "$HERE/dist/adb-recon" ]]; then
+  exec "$HERE/dist/adb-recon" "$@"
+fi
+
+PY="${PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if command -v python3 >/dev/null 2>&1; then PY=python3
+  elif command -v python  >/dev/null 2>&1; then PY=python
+  else echo "adb-recon: python 3 not found; install Python 3.8+" >&2; exit 1
+  fi
+fi
+exec "$PY" -m adbrecon "$@"
