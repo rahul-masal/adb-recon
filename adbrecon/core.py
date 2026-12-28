@@ -59,6 +59,12 @@ class Adb:
     def exec_out(self, serial: str, remote_cmd: str, timeout: int = 120) -> bytes:
         return self.run("-s", serial, "exec-out", remote_cmd, timeout=timeout, binary=True).stdout
 
+    def start_shell(self, serial: str, remote_cmd: str) -> subprocess.Popen:
+        """Start a long-running shell command; its output is a text pipe."""
+        return subprocess.Popen([self.adb, "-s", serial, "shell", remote_cmd], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", errors="replace")
+
     def stream_file(self, serial: str, path: str):
         """Yield a device file in chunks, so large downloads never sit in memory."""
         proc = subprocess.Popen([self.adb, "-s", serial, "exec-out", f"cat {shlex.quote(path)}"],

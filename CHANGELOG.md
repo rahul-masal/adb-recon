@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 (2026-12-29)
+
+### Added
+- Screen recording from the dashboard, saved as MP4 (up to 3 minutes, without sound).
+- Bug reports: a screenshot, device details, logs and crashes in one zip, with a review
+  step before saving.
+- Logs for a single app, including lines from before it restarted, with crashes
+  highlighted and a crashes-only view.
+
 ## 2.0.0 (2026-12-28)
 
 ### Added

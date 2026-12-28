@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import __version__, apps as apps_mod, device, remotes
+from . import __version__, apps as apps_mod, capture, device, remotes
 from .core import ADB_PORT, Adb
 from .mirror import launch_scrcpy, scrcpy_options, start_error
 from .scan import default_subnet, parse_subnet, scan_subnet
@@ -55,6 +55,8 @@ class Context:
 
 
 CTX: Context  # set by serve()
+OUTBOX = capture.Outbox()
+RECORDER = capture.Recorder(OUTBOX)
 STAGE = {}  # upload session id -> temp dir holding its parts
 
 
@@ -547,7 +549,55 @@ class Handler(BaseHTTPRequestHandler):
             lines = int(q.get("lines", 400))
         except ValueError:
             raise ApiError("lines must be a number") from None
-        self._send_json({"entries": device.logcat(CTX.adb, self._need(q, "serial"), q.get("level", "I"), lines)})
+        self._send_json({"entries": device.logcat(CTX.adb, self._need(q, "serial"), q.get("level", "I"), lines,
+                                                   q.get("package", ""), q.get("crashes") == "1")})
+
+    def _api_foreground(self):
+        self._send_json({"package": capture.foreground_app(CTX.adb, self._need(self._query(), "serial"))})
+
+    # -- recordings and bug reports --------------------------------------------- #
+    def _api_record(self):
+        self._send_json(RECORDER.status(self._need(self._query(), "serial")))
+
+    def _api_record_start(self):
+        b = self._json_body()
+        serial = self._need(b, "serial")
+        if CTX.demo:
+            raise ApiError("recording needs a real device; this is demo mode")
+        RECORDER.start(CTX.adb, serial, b.get("quality", "standard"), b.get("limit", 60))
+        self._send_json({"ok": True})
+
+    def _api_record_stop(self):
+        RECORDER.stop(self._need(self._json_body(), "serial"))
+        self._send_json({"ok": True})
+
+    def _api_report(self):
+        b = self._json_body()
+        serial, note, package = self._need(b, "serial"), b.get("note") or "", b.get("package") or ""
+        if not isinstance(note, str) or not isinstance(package, str):
+            raise ApiError("note and package must be text")
+        self._send_json(capture.build_report(
+            CTX.adb, serial, OUTBOX, note, package, screenshot=b.get("screenshot") is True,
+            details=b.get("details") is True, logs=b.get("logs") is True))
+
+    def _api_generated(self):
+        q = self._query()
+        item = OUTBOX.items.get(self._need(q, "id"))
+        if not item or not os.path.exists(item[0]):
+            raise ApiError("this file is no longer available", 404)
+        path, name, _ = item
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        extra = {} if ctype in INLINE_TYPES else {"Content_Disposition": _attachment(name)}
+        with open(path, "rb") as f:
+            self._start(200, ctype, os.path.getsize(path), **extra)
+            shutil.copyfileobj(f, self.wfile)
+
+    def _api_generated_discard(self):
+        key = self._need(self._json_body(), "id")
+        for part in OUTBOX.items.get(key, ("", "", {}))[2].get("parts", ()):
+            OUTBOX.discard(part)
+        OUTBOX.discard(key)
+        self._send_json({"ok": True})
 
     def _api_logcat_clear(self):
         device.clear_logcat(CTX.adb, self._need(self._json_body(), "serial"))
@@ -565,7 +615,8 @@ GET_ROUTES = {
     "/api/overview": H._api_overview, "/api/metrics": H._api_metrics, "/api/processes": H._api_processes,
     "/api/screen": H._api_screen, "/api/apps": H._api_apps, "/api/app": H._api_app, "/api/apk": H._api_apk,
     "/api/ls": H._api_ls, "/api/gallery": H._api_gallery, "/api/file": H._api_file, "/api/text": H._api_text,
-    "/api/logcat": H._api_logcat,
+    "/api/logcat": H._api_logcat, "/api/foreground": H._api_foreground, "/api/record": H._api_record,
+    "/api/generated": H._api_generated,
 }
 POST_ROUTES = {
     "/api/connect": H._api_connect, "/api/disconnect": H._api_disconnect, "/api/tcpip": H._api_tcpip,
@@ -576,6 +627,8 @@ POST_ROUTES = {
     "/api/install": H._api_install, "/api/stage": H._api_stage, "/api/install-staged": H._api_install_staged,
     "/api/upload": H._api_upload, "/api/mkdir": H._api_mkdir, "/api/rename": H._api_rename,
     "/api/delete": H._api_delete, "/api/logcat/clear": H._api_logcat_clear, "/api/shell": H._api_shell,
+    "/api/record/start": H._api_record_start, "/api/record/stop": H._api_record_stop,
+    "/api/report": H._api_report, "/api/generated/discard": H._api_generated_discard,
 }
 
 
@@ -611,3 +664,5 @@ def serve(adb: Adb, scrcpy_path: str, env: dict, host: str = "127.0.0.1",
         log("stopping web UI")
     finally:
         httpd.server_close()
+        RECORDER.close()
+        OUTBOX.close()

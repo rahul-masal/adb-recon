@@ -39,7 +39,13 @@ LOGS = [("I", "ActivityManager", "Start proc 8123:com.example.weather/u0a143 for
         ("D", "SurfaceFlinger", "Frame presented in 7.8 ms"),
         ("V", "FieldNotes", "Autosaved draft"),
         ("W", "PackageManager", "Slow operation: 212 ms to resolve intent"),
-        ("I", "BatteryService", "Level 82%, 31.4 C, charging over USB")]
+        ("I", "BatteryService", "Level 82%, 31.4 C, charging over USB")] * 4 + [
+        ("E", "AndroidRuntime", "FATAL EXCEPTION: main"),
+        ("E", "AndroidRuntime", "Process: com.example.budget, PID: 4321"),
+        ("E", "AndroidRuntime", "java.lang.IllegalStateException: No account selected"),
+        ("E", "AndroidRuntime", "\tat com.example.budget.SyncActivity.onResume(SyncActivity.kt:48)")]
+LOG_APPS = {"WeatherSync": "com.example.weather", "MusicPlayer": "com.example.music", "BudgetApp": "com.example.budget",
+            "FieldNotes": "com.example.fieldnotes", "AndroidRuntime": "com.example.budget"}
 README = "Field notes\n===========\n\n- Check the north trail markers\n- Replace the camera battery\n- Upload photos on Friday\n"
 
 
@@ -118,6 +124,10 @@ class DemoAdb(Adb):
             return self._status("@@prop" in cmd)
         if cmd == "screencap -p":
             return (ART / "screen.png").read_bytes()
+        if cmd.startswith("pm list packages -U"):
+            return "".join(f"package:{n} uid:{10100 + i}\n" for i, n in enumerate(self.apps) if n == cmd.split()[-1])
+        if cmd.startswith("dumpsys activity"):
+            return "  topResumedActivity=ActivityRecord{1a2b3c u0 com.example.budget/.SyncActivity t42}\n"
         if cmd.startswith("pm list packages"):
             names = self.disabled if cmd.endswith("-d") else self.apps + ([] if "-3" in cmd else SYSTEM_APPS)
             return "".join(f"package:{n}\n" for n in sorted(names))
@@ -236,10 +246,13 @@ class DemoAdb(Adb):
             self.log_from = time.time()
             return ""
         order = "VDIWEF"
+        uid = next((int(a[6:]) for a in args if a.startswith("--uid=")), None)
+        only = self.apps[uid - 10100] if uid is not None else None
         rows, t = [], self.log_from
         while t < time.time():
             level, tag, text = LOGS[int(t / 0.9) % len(LOGS)]
-            if order.index(level) >= order.index(args[-1][-1]):
+            if (order.index(level) >= order.index(args[-1][-1]) and only in (None, LOG_APPS.get(tag))
+                    and ("crash" not in args or tag == "AndroidRuntime")):
                 rows.append(time.strftime("%m-%d %H:%M:%S", time.localtime(t))
                             + f".{int(t * 1000) % 1000:03d}  4{int(t) % 900:03d}  4120 {level} {tag}: {text}")
             t += 0.9

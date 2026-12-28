@@ -51,13 +51,14 @@ small screens, and <kbd>Ctrl</kbd> <kbd>K</kbd> jumps to any page.
 | Page | What you can do |
 |---|---|
 | **Overview** | Watch battery, storage, memory, CPU and network live; flip quick settings such as Wi-Fi and dark mode; restart; export a device report or CSV |
-| **Screen** | See the screen, tap, swipe, type and press keys from the browser; save screenshots; start scrcpy with your choice of size, quality and frame rate |
+| **Screen** | See the screen, tap, swipe, type and press keys from the browser; save screenshots; record a video of up to 3 minutes; start scrcpy with your choice of size, quality and frame rate |
 | **Files** | Browse, upload by drag and drop, download, rename, delete, create folders, preview images and text |
 | **Gallery** | Browse photos by folder and view them full size |
 | **Apps** | Install APKs, bundles and split APKs; open, stop, disable, clear or uninstall apps; see versions and permissions; save an app's APK |
 | **Processes** | See what is using memory and CPU |
-| **Logs** | Follow logcat live with level and text filters, pause, save |
+| **Logs** | Follow logcat live for the whole phone or one app, jump to crashes, filter, pause, save |
 | **Terminal** | Run shell commands with history |
+| **Bug report** | Collect a screenshot, device details, logs and crashes into one zip, and review it before saving |
 | **Connections** | Connect over Wi-Fi, pair with a code (Android 11+), save devices by name, scan your network |
 
 Anything that deletes data or cuts a connection asks first.
@@ -65,6 +66,14 @@ Anything that deletes data or cuts a connection asks first.
 ### Screen control
 
 ![Screen page: the phone's screen beside touch, typing and mirroring controls](docs/screenshots/screen-dark.png)
+
+### Bug reports
+
+![Bug report page: notes, chosen app and what to include](docs/screenshots/report-light.png)
+
+Everything stays on your computer, and you can read each file before saving the zip. The
+phone's name and serial number are left out of the device details, but screenshots and
+logs can still contain private information, so check them before sharing.
 
 ### Files and apps
 
@@ -167,6 +176,7 @@ adbrecon/
   cli.py        commands and the automatic flow
   webui.py      dashboard server and JSON API
   device.py     status, screen, files, apps, logs
+  capture.py    screen recordings and bug reports
   static/       dashboard front end (plain HTML, CSS, JavaScript)
   demo.py       the made-up phone behind --demo
   core.py       adb wrapper            remotes.py   saved devices, address checks

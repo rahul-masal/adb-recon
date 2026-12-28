@@ -12,7 +12,7 @@ a = Analysis(
     hiddenimports=[
         'adbrecon', 'adbrecon.cli', 'adbrecon.core', 'adbrecon.acquire',
         'adbrecon.apps', 'adbrecon.scan', 'adbrecon.mirror', 'adbrecon.webui',
-        'adbrecon.util', 'adbrecon.remotes', 'adbrecon.device', 'adbrecon.demo',
+        'adbrecon.util', 'adbrecon.remotes', 'adbrecon.device', 'adbrecon.demo', 'adbrecon.capture',
     ],
     hookspath=[],
     runtime_hooks=[],

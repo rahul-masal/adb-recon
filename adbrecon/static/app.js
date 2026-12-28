@@ -4,7 +4,7 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const SVG = 'http://www.w3.org/2000/svg';
 const TITLES = {overview: 'Overview', screen: 'Screen', files: 'Files', gallery: 'Gallery', apps: 'Apps',
-  processes: 'Processes', logcat: 'Logs', terminal: 'Terminal', devices: 'Connections'};
+  processes: 'Processes', logcat: 'Logs', terminal: 'Terminal', report: 'Bug report', devices: 'Connections'};
 const S = {devices: [], serial: '', view: '', status: {}, cleanup: [], run: 0, path: '/sdcard', term: [], history: []};
 
 // ---- building blocks -------------------------------------------------------
@@ -144,6 +144,19 @@ function lightbox(paths, at) {
   document.body.append(d); show(at); d.showModal();
 }
 
+// A box for one installed app, with suggestions and a shortcut to the app on screen.
+function appPicker(onchange) {
+  const id = 'apps-' + Math.random().toString(36).slice(2), options = h('datalist', {id});
+  const input = h('input', {type: 'search', list: id, placeholder: 'Any app', 'aria-label': 'App', autocomplete: 'off', spellcheck: false, onchange});
+  get('apps', {system: 0}).then(r => options.append(...r.packages.map(p => h('option', {value: p})))).catch(() => {});
+  const current = btn('App on screen', act(async () => {
+    const {package: pkg} = await get('foreground');
+    if (!pkg) throw new Error('No app is open on the phone right now');
+    input.value = pkg; await onchange();
+  }));
+  return {input, options, current, value: () => input.value.trim()};
+}
+
 // ---- live line chart ---------------------------------------------------------
 function lineChart(series, fmt, fixedMax) {
   const box = h('div', {class: 'chart'}), svg = s('svg', {role: 'img'}), tip = h('div', {class: 'tip', hidden: true});
@@ -266,6 +279,28 @@ async function mirror(options) {
 }
 
 // ---- screen ----------------------------------------------------------------------
+function recordCard() {
+  const quality = h('select', {}, [['standard', 'Standard'], ['high', 'High'], ['small', 'Small file']].map(([v, t]) => h('option', {value: v}, t)));
+  const limit = h('select', {}, [['60', '1 minute'], ['30', '30 seconds'], ['180', '3 minutes']].map(([v, t]) => h('option', {value: v}, t)));
+  const box = h('div'), list = h('div'), known = new Set();
+  let first = true, was = null;
+  const link = f => url('/api/generated', {id: f.id});
+  const start = btn('Start recording', act(async () => { await post('record/start', {quality: quality.value, limit: Number(limit.value)}); await poll(); }), {ic: 'record', cls: 'primary'});
+  const stop = btn('Stop and save', act(async () => { await post('record/stop', {}); await poll(); }), {cls: 'danger'});
+  const time = h('span'), idle = h('div', {class: 'row top'}, field('Quality', quality), field('Stop after', limit), start), running = h('div', {class: 'row'}, h('span', {class: 'rec'}, h('i'), time), h('span', {class: 'grow'}), stop);
+  async function poll() {
+    const r = await get('record');
+    if (was !== r.recording) { box.replaceChildren(r.recording ? running : idle); was = r.recording; }
+    const mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+    if (r.recording) time.textContent = `Recording ${mmss(Math.min(r.elapsed, r.limit))} of ${mmss(r.limit)}`;
+    const fresh = r.files.filter(f => !known.has(f.id));
+    fresh.forEach(f => { known.add(f.id); if (!first) { save(link(f), f.name); toast('Recording saved to your downloads', 'good'); } });
+    if (fresh.length || first) list.replaceChildren(...r.files.map(f => h('div', {class: 'row'}, h('span', {class: 'mono grow'}, f.name), h('span', {class: 'muted small'}, size(f.size)), iconBtn('Download ' + f.name, 'download', () => save(link(f), f.name)))));
+    first = false;
+  }
+  every(1000, () => poll().catch(e => { if (was) fail(e); was = null; }));
+  return h('section', {class: 'card'}, h('h2', {}, 'Record the screen'), h('p', {class: 'muted small'}, 'Saves an MP4 video, without sound. It keeps going if you open another page, and is removed from the phone once copied.'), h('br'), box, list);
+}
 async function screen(root) {
   const img = h('img', {alt: 'Phone screen', draggable: 'false'}), live = h('input', {type: 'checkbox', class: 'switch', role: 'switch'});
   let shown = '', busy = null, closed = false;
@@ -308,7 +343,7 @@ async function screen(root) {
       h('section', {class: 'card'}, h('h2', {}, 'Control from here'), h('p', {class: 'muted'}, 'Click the picture to tap, drag to swipe, or hold to long-press.'), h('br'),
         h('div', {class: 'row'}, h('label', {class: 'check'}, live, 'Live view'), h('span', {class: 'grow'}), btn('Refresh', act(load), {ic: 'refresh'}), btn('Save image', () => save(url('/api/screen', {serial: S.serial, download: 1})), {ic: 'download'})), h('br'),
         h('form', {class: 'row', onsubmit: e => { e.preventDefault(); if (text.value) input({kind: 'text', text: text.value}).then(() => { text.value = ''; }).catch(fail); }}, h('div', {class: 'fill field'}, text), h('button', {class: 'btn'}, 'Type'), btn('Enter', act(() => input({kind: 'key', key: 'enter'}))), btn('Delete', act(() => input({kind: 'key', key: 'delete'}))))),
-      form,
+      recordCard(), form,
       h('section', {class: 'card'}, h('h2', {}, 'More keys'), h('div', {class: 'row'}, [['Notifications', 'notifications'], ['Wake', 'wake'], ['Sleep', 'sleep'], ['Play or pause', 'play_pause'], ['Previous track', 'previous'], ['Next track', 'next'], ['Mute', 'mute'], ['Camera', 'camera']].map(([l, k]) => btn(l, act(() => input({kind: 'key', key: k})))))))));
   await load();
   every(400, async () => { if (live.checked) await load(); });
@@ -477,20 +512,27 @@ async function processes(root) {
 
 // ---- logs ------------------------------------------------------------------------------
 async function logcat(root) {
-  let rows = [], paused = false;
+  let rows = [], paused = false, crashes = false;
   const out = h('div', {class: 'console', tabIndex: 0, role: 'log', 'aria-live': 'off', 'aria-label': 'Device log'}), count = h('span', {class: 'muted'});
   const level = h('select', {'aria-label': 'Level', onchange: act(() => load())}, [['V', 'Verbose and up'], ['D', 'Debug and up'], ['I', 'Info and up'], ['W', 'Warnings and up'], ['E', 'Errors only']].map(([v, t]) => h('option', {value: v, selected: v === 'I'}, t)));
+  const app = appPicker(act(() => load()));
+  const isCrash = r => (r.tag === 'AndroidRuntime' && r.level === 'E') || (r.tag === 'DEBUG' && r.level === 'F') || /^ANR in /.test(r.message);
+  const jump = btn('', () => { const all = out.querySelectorAll('.log.crash'); if (all.length) { if (!paused) pause.click(); all[all.length - 1].scrollIntoView({block: 'center'}); } }, {cls: 'danger'});
+  jump.hidden = true;
   const filter = h('input', {type: 'search', placeholder: 'Filter by tag, text or PID', 'aria-label': 'Filter', class: 'fill', oninput: () => draw()});
   const shown = () => { const f = filter.value.toLowerCase(); return rows.filter(r => `${r.tag} ${r.message} ${r.pid}`.toLowerCase().includes(f)); };
   function draw() {
     const end = out.scrollHeight - out.scrollTop - out.clientHeight < 40, list = shown();
-    out.replaceChildren(...(list.length ? list.map(r => h('div', {class: 'log'}, h('time', {}, r.time), h('span', {class: 'lvl ' + r.level}, r.level), h('span', {class: 'muted'}, r.tag), h('span', {class: 'msg'}, r.message))) : [empty('No log lines', 'Nothing at this level matches yet.', 'logcat')]));
+    out.replaceChildren(...(list.length ? list.map(r => h('div', {class: 'log' + (isCrash(r) ? ' crash' : '')}, h('time', {}, r.time), h('span', {class: 'lvl ' + r.level}, r.level), h('span', {class: 'muted'}, r.tag), h('span', {class: 'msg'}, r.message))) : [empty('No log lines', 'Nothing at this level matches yet.', 'logcat')]));
     count.textContent = `${list.length} lines`;
+    const n = list.filter(r => /^FATAL EXCEPTION|^ANR in |^Fatal signal|^\*\*\* \*\*\*/.test(r.message)).length;
+    jump.hidden = !n; jump.textContent = `${n} crash${n === 1 ? '' : 'es'}: show latest`;
     if (end) out.scrollTop = out.scrollHeight;
   }
-  async function load() { const lv = level.value, r = await get('logcat', {level: lv, lines: 600}); if (lv === level.value) { rows = r.entries; draw(); } }
+  async function load() { const now = () => [level.value, app.value(), crashes].join(), asked = now(), r = await get('logcat', {level: level.value, lines: 600, package: app.value(), crashes: crashes ? 1 : 0}); if (asked === now()) { rows = r.entries; draw(); } }
   const pause = btn('Pause', () => { paused = !paused; pause.lastChild.textContent = paused ? 'Resume' : 'Pause'; pause.setAttribute('aria-pressed', String(paused)); }, {ic: 'pause'});
-  root.append(h('div', {class: 'row'}, level, filter, count, pause, btn('Save', () => saveText('logcat.txt', shown().map(r => `${r.time} ${r.pid} ${r.level} ${r.tag}: ${r.message}`).join('\n') + '\n'), {ic: 'download'}),
+  root.append(h('div', {class: 'row'}, h('div', {class: 'fill field'}, app.input), app.options, app.current, segmented([[false, 'All logs'], [true, 'Crashes only']], crashes, v => { crashes = v; load().catch(fail); }), jump),
+    h('div', {class: 'row'}, level, filter, count, pause, btn('Save', () => saveText('logcat.txt', shown().map(r => `${r.time} ${r.pid} ${r.level} ${r.tag}: ${r.message}`).join('\n') + '\n'), {ic: 'download'}),
     btn('Clear', act(async () => { if (!await ask("Clear the phone's log?", 'Everything logged so far will be erased.', 'Clear log', true)) return; await post('logcat/clear', {}); await load(); }), {ic: 'trash'})), h('section', {class: 'card flush'}, out));
   await load(); out.scrollTop = out.scrollHeight;
   every(2000, async () => { if (!paused) await load(); });
@@ -515,6 +557,27 @@ async function terminal(root) {
   root.append(h('div', {class: 'row'}, h('span', {class: 'muted'}, 'Try:'), ['uptime', 'df -h /sdcard', 'dumpsys battery', 'wm size'].map(c => btn(c, () => run(c), {cls: 'mono'})), h('span', {class: 'grow'}), btn('Clear', () => { S.term = []; draw(); }, {ic: 'trash'})),
     h('section', {class: 'card flush'}, out, h('div', {class: 'prompt'}, h('span', {class: 'mono muted'}, '$'), input)), h('p', {class: 'muted small'}, 'Each command runs on its own and stops after 60 seconds. Programs that wait for input will not work here.'));
   draw(); input.focus({preventScroll: true});
+}
+
+// ---- bug report ----------------------------------------------------------------------------
+async function report(root) {
+  const note = h('textarea', {placeholder: 'What did you do, what did you expect, and what happened instead?', maxLength: 20000}), app = appPicker(() => {});
+  const flag = (label, hint) => { const box = h('input', {type: 'checkbox', checked: true}); return {box, el: h('label', {class: 'check'}, box, h('span', {}, label, ' ', h('span', {class: 'muted small'}, hint)))}; };
+  const shot = flag('Screenshot', 'of the screen right now'), info = flag('Device details', 'model, Android version, storage; no serial number or phone name'), logs = flag('Logs and crashes', 'only from the app above, if you choose one');
+  const out = h('section', {class: 'card', hidden: true});
+  let last = null;
+  const discard = async () => { if (last) { const id = last; last = null; await post('generated/discard', {id}); } out.hidden = true; };
+  const create = btn('Create report', act(async () => {
+    await discard();
+    const r = await post('report', {note: note.value, package: app.value(), screenshot: shot.box.checked, details: info.box.checked, logs: logs.box.checked});
+    last = r.id; out.hidden = false;
+    out.replaceChildren(h('div', {class: 'card-head'}, h('h2', {}, 'Check it before you share it'), h('span', {class: 'grow'}), btn('Discard', act(discard)), btn(`Save zip (${size(r.size)})`, () => save(url('/api/generated', {id: r.id}), r.name), {ic: 'download', cls: 'primary'})),
+      h('p', {class: 'muted'}, 'Screenshots and logs can contain names, messages or account details. Open each file and make sure you are happy to share it.'), h('br'),
+      ...r.files.map(f => h('details', {class: 'report-file', open: !!f.image}, h('summary', {}, icon(f.image ? 'gallery' : 'file'), h('strong', {class: 'grow'}, f.name), h('span', {class: 'muted small'}, size(f.size))), f.image ? h('img', {src: url('/api/generated', {id: f.image}), alt: 'Screenshot in this report'}) : h('pre', {tabIndex: 0}, f.text))));
+    out.scrollIntoView({block: 'start'});
+  }), {ic: 'report', cls: 'primary'});
+  root.append(h('section', {class: 'card'}, h('h2', {}, 'Report a problem'), h('p', {class: 'muted'}, 'Collects what a developer needs into one zip file. Nothing is sent anywhere.'), h('br'),
+    h('div', {class: 'stack'}, field('What went wrong', note), h('div', {class: 'row top'}, field('App (optional)', app.input, 'fill'), app.options, app.current), shot.el, info.el, logs.el, h('div', {}, create))), out);
 }
 
 // ---- connections -----------------------------------------------------------------------------
@@ -552,7 +615,7 @@ async function devices(root) {
 }
 
 // ---- frame -------------------------------------------------------------------------------------
-const VIEWS = {overview, screen, files, gallery, apps, processes, logcat, terminal, devices};
+const VIEWS = {overview, screen, files, gallery, apps, processes, logcat, terminal, report, devices};
 async function show() {
   const name = location.hash.slice(1), view = VIEWS[name] ? name : 'overview', main = $('#main');
   if (name === 'main') return;

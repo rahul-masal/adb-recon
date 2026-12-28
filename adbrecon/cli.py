@@ -16,7 +16,7 @@ from .util import die, log, warn
 try:  # package execution vs. frozen
     from . import __version__
 except Exception:  # noqa: BLE001
-    __version__ = "2.0.0"
+    __version__ = "2.1.0"
 
 
 class Tooling:

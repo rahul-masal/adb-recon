@@ -347,14 +347,36 @@ def apk_paths(adb: Adb, serial: str, package: str):
 LOG_RE = re.compile(r"(\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+(\d+) ([VDIWEF]) (.*?)\s*: ?(.*)")
 
 
-def logcat(adb: Adb, serial: str, level: str = "I", lines: int = 400):
+def check_installed(adb: Adb, serial: str, package: str) -> int:
+    """The app's user id; DeviceError if it is not installed."""
+    out = adb.shell(serial, f"pm list packages -U --user 0 {_package(package)}", timeout=30)
+    m = re.search(rf"^package:{re.escape(package)} uid:(\d+)", out, re.M)
+    if not m:
+        raise DeviceError(f"{package} is not installed")
+    return int(m.group(1))
+
+
+def log_text(adb: Adb, serial: str, level: str = "I", lines: int = 400, package: str = "",
+             crashes: bool = False) -> str:
+    """Recent log lines, optionally from one app or from the crash log only.
+
+    Filtering by the app's user id, not its process, keeps lines from before a restart."""
     if level not in LOG_LEVELS:
         raise DeviceError(f"unknown log level: {level!r}")
-    lines = max(1, min(int(lines), 5000))
-    r = adb.run("-s", serial, "logcat", "-d", "-v", "threadtime", "-t", str(lines), f"*:{level}", timeout=30)
+    args = ["logcat", "-d", "-v", "threadtime", "-t", str(max(1, min(int(lines), 5000)))]
+    if crashes:
+        args += ["-b", "crash"]
+    if package:
+        args.append(f"--uid={check_installed(adb, serial, package)}")
+    r = adb.run("-s", serial, *args, f"*:{level}", timeout=30)
     if r.returncode != 0:
         raise DeviceError((r.stderr or "").strip() or "cannot read the log")
-    rows = (LOG_RE.fullmatch(ln.rstrip()) for ln in r.stdout.splitlines())
+    return "\n".join(ln.rstrip() for ln in r.stdout.splitlines() if not ln.startswith("--------- "))
+
+
+def logcat(adb: Adb, serial: str, level: str = "I", lines: int = 400, package: str = "", crashes: bool = False):
+    text = log_text(adb, serial, level, lines, package, crashes)
+    rows = (LOG_RE.fullmatch(ln) for ln in text.splitlines())
     return [{"time": m[2], "pid": m[3], "level": m[5], "tag": m[6], "message": m[7]} for m in rows if m]
 
 
