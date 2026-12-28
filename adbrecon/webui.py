@@ -1,29 +1,46 @@
-"""Local web UI: browse device files + photo gallery, install/uninstall APKs,
-connect/scan/mirror -- all over adb. Bound to localhost only.
-"""
+"""Web dashboard server: a JSON API over adb plus the static front end in static/.
+
+Listens on this computer only by default. Requests made by other websites are
+refused, and any wider --host needs the access token printed at start-up."""
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import mimetypes
 import os
+import secrets
 import shutil
+import socket
+import subprocess
 import tempfile
 import threading
+import time
 import webbrowser
+import zipfile
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
 
-from . import apps as apps_mod
+from . import __version__, apps as apps_mod, device, remotes
 from .core import ADB_PORT, Adb
-from .mirror import launch_scrcpy
-from .scan import default_subnet, scan_subnet
-from .util import log
+from .mirror import launch_scrcpy, scrcpy_options, start_error
+from .scan import default_subnet, parse_subnet, scan_subnet
+from .util import die, is_windows, log
 
+STATIC = Path(__file__).resolve().parent / "static"
+STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
+                "/app.css": ("app.css", "text/css; charset=utf-8"),
+                "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                "/icon.svg": ("icon.svg", "image/svg+xml")}
 GALLERY_DIRS = ["/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Download", "/sdcard/Movies"]
 IMAGE_EXTS = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic"]
+INLINE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp")
+MAX_JSON = 1 << 20
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
+       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 @dataclass
@@ -32,109 +49,201 @@ class Context:
     scrcpy_path: str
     env: dict
     port: int = ADB_PORT
+    bind_host: str = "127.0.0.1"
+    token: str = ""  # required from every client when set
+    demo: bool = False
 
 
 CTX: Context  # set by serve()
 STAGE = {}  # upload session id -> temp dir holding its parts
 
 
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _trusted_host(header: str) -> bool:
+    """True if a Host header names this server by IP, localhost or --host."""
+    try:
+        name = urlparse(f"//{header}").hostname or ""
+        if name in ("localhost", CTX.bind_host.lower()):
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+class PanelServer(ThreadingHTTPServer):
+    """Refuses a port that is in use. On Windows SO_REUSEADDR, the http.server
+    default, would let two servers share it silently."""
+    allow_reuse_address = not is_windows()
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if is_windows():
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _attachment(filename: str) -> str:
+    """Content-Disposition value; headers are Latin-1, so other names need RFC 6266."""
+    plain = "".join(c if " " <= c <= "~" and c not in '"\\' else "_" for c in filename)
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "adb-recon"
+    started = False  # a response has begun, so an error reply can't be sent any more
 
     # -- plumbing ----------------------------------------------------------- #
     def log_message(self, fmt, *args):  # quieter console
         pass
 
-    def _send_json(self, obj, status=200):
-        body = json.dumps(obj).encode("utf-8")
+    def _start(self, status, content_type, length=None, **headers):
+        self.started = True
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_bytes(self, data: bytes, content_type: str, filename=None):
-        self.send_response(200)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for name, value in {"Cache-Control": "no-store", **headers}.items():
+            self.send_header(name.replace("_", "-"), value)
         self.end_headers()
+
+    def _send_bytes(self, data: bytes, content_type: str, status=200, **headers):
+        self._start(status, content_type, len(data), **headers)
         self.wfile.write(data)
 
-    def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        return self.rfile.read(length) if length else b""
+    def _send_json(self, obj, status=200):
+        self._send_bytes(json.dumps(obj).encode("utf-8"), "application/json", status)
 
-    def _json_body(self):
-        raw = self._read_body()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    def _length(self) -> int:
+        try:
+            return max(int(self.headers.get("Content-Length") or 0), 0)
+        except ValueError:
+            raise ApiError("bad Content-Length") from None
+
+    def _json_body(self) -> dict:
+        length = self._length()
+        if length > MAX_JSON:
+            raise ApiError("request too large", 413)
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        except ValueError:
+            raise ApiError("invalid JSON") from None
+        if not isinstance(body, dict):
+            raise ApiError("a JSON object is required")
+        return body
+
+    def _save_body(self, dest: str) -> None:
+        """Stream an upload to disk."""
+        left = self._length()
+        if not left:
+            raise ApiError("empty upload")
+        with open(dest, "wb") as f:
+            while left:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ApiError("upload was cut off")
+                f.write(chunk)
+                left -= len(chunk)
 
     def _query(self):
         return {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
 
-    # -- GET ---------------------------------------------------------------- #
+    @staticmethod
+    def _need(src: dict, *names):
+        """Required string parameters."""
+        values = []
+        for n in names:
+            v = src.get(n)
+            if not isinstance(v, str) or not v:
+                raise ApiError(f"{n} required")
+            values.append(v)
+        return values if len(values) > 1 else values[0]
+
+    # -- access control ------------------------------------------------------ #
+    def _reject_foreign(self) -> bool:
+        """Refuse requests that other websites make through the user's browser.
+
+        Host must be an IP literal, localhost or --host, which defeats DNS
+        rebinding (that needs a domain name). Browsers attach Origin to every
+        cross-site POST, so when present it must be this panel's own. Clients
+        that send no Origin, such as curl, are local programs, not websites."""
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        if (_trusted_host(host) and origin in (None, f"http://{host}")
+                and self.headers.get("Sec-Fetch-Site") != "cross-site"):
+            return False
+        self._refuse("request blocked: it did not come from this panel", 403)
+        return True
+
+    def _refuse(self, message, status):
+        # Drain a small body so closing the socket doesn't discard the reply.
+        self.rfile.read(min(self._length(), 65536))
+        self._send_json({"error": message}, status)
+
+    def _has_token(self) -> bool:
+        if not CTX.token:
+            return True
+        cookies = dict(c.strip().partition("=")[::2] for c in self.headers.get("Cookie", "").split(";"))
+        return hmac.compare_digest(cookies.get("adb_recon", "").encode(), CTX.token.encode())
+
+    def _sign_in(self) -> bool:
+        """Swap a ?token= link for a cookie. True if this request has been answered."""
+        given = self._query().get("token", "")
+        if CTX.token and given and hmac.compare_digest(given.encode(), CTX.token.encode()):
+            self._start(303, "text/plain", 0, Location="/",
+                        Set_Cookie=f"adb_recon={CTX.token}; HttpOnly; SameSite=Strict; Path=/")
+            return True
+        return False
+
+    # -- dispatch ------------------------------------------------------------ #
     def do_GET(self):
-        path = urlparse(self.path).path
-        try:
-            if path == "/":
-                body = INDEX_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            elif path == "/favicon.ico":
-                self.send_response(204)
-                self.end_headers()
-            elif path == "/api/devices":
-                self._send_json({"devices": self._devices()})
-            elif path == "/api/apps":
-                self._api_apps()
-            elif path == "/api/ls":
-                self._api_ls()
-            elif path == "/api/gallery":
-                self._api_gallery()
-            elif path == "/api/file":
-                self._api_file()
-            else:
-                self._send_json({"error": "not found"}, 404)
-        except BrokenPipeError:
-            pass
-        except Exception as e:  # noqa: BLE001
-            self._send_json({"error": str(e)}, 500)
+        self._handle(GET_ROUTES, static=True)
 
-    # -- POST --------------------------------------------------------------- #
     def do_POST(self):
+        self._handle(POST_ROUTES)
+
+    def _handle(self, routes, static=False):
         path = urlparse(self.path).path
         try:
-            if path == "/api/connect":
-                self._api_connect()
-            elif path == "/api/disconnect":
-                self._api_disconnect()
-            elif path == "/api/tcpip":
-                self._api_tcpip()
-            elif path == "/api/scan":
-                self._api_scan()
-            elif path == "/api/mirror":
-                self._api_mirror()
-            elif path == "/api/uninstall":
-                self._api_uninstall()
-            elif path == "/api/install":
-                self._api_install()
-            elif path == "/api/stage":
-                self._api_stage()
-            elif path == "/api/install-staged":
-                self._api_install_staged()
-            else:
-                self._send_json({"error": "not found"}, 404)
-        except BrokenPipeError:
-            pass
+            # The page itself stays reachable from links on other sites; it holds no data.
+            if not (static and path in STATIC_FILES) and self._reject_foreign():
+                return
+            if static and path == "/" and self._sign_in():
+                return
+            if not self._has_token():
+                return self._refuse("open the full link, with its token, printed where adb-recon was started", 401)
+            if static and path in STATIC_FILES:
+                name, ctype = STATIC_FILES[path]
+                return self._send_bytes((STATIC / name).read_bytes(), ctype, Cache_Control="no-cache",
+                                        Content_Security_Policy=CSP, X_Frame_Options="DENY")
+            if path not in routes:
+                raise ApiError("not found", 404)
+            routes[path](self)
+        except ConnectionError:
+            self.close_connection = True  # the browser went away
         except Exception as e:  # noqa: BLE001
-            self._send_json({"error": str(e)}, 500)
+            if self.started:
+                self.close_connection = True
+                return
+            status = (e.status if isinstance(e, ApiError)
+                      else 400 if isinstance(e, (device.DeviceError, remotes.RemoteError))
+                      else 504 if isinstance(e, subprocess.TimeoutExpired) else 500)
+            message = "the device took too long to answer" if status == 504 else str(e)
+            self._send_json({"error": message}, status)
 
-    # -- handlers ----------------------------------------------------------- #
-    def _devices(self):
+    # -- devices and connections --------------------------------------------- #
+    def _api_status(self):
+        self._send_json({"version": __version__, "demo": CTX.demo, "adb_port": CTX.port,
+                         "mirror": bool(CTX.scrcpy_path)})
+
+    def _api_devices(self):
         out = []
         for d in CTX.adb.devices():
             info = {"serial": d.serial, "state": d.state, "wireless": d.is_wireless,
@@ -146,144 +255,354 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
             out.append(info)
-        return out
+        self._send_json({"devices": out})
+
+    def _public_blocked(self, body, host, port) -> bool:
+        """Public-IP guard: ask the browser to confirm; it retries with allow_public."""
+        if body.get("allow_public") is True:
+            return False
+        warning = remotes.public_warning(host, port)
+        if warning:
+            self._send_json({"error": warning, "needs_confirm": True}, 409)
+        return bool(warning)
 
     def _api_connect(self):
         b = self._json_body()
-        host = b.get("host", "").strip()
-        port = int(b.get("port", CTX.port))
-        if not host:
-            return self._send_json({"error": "host required"}, 400)
-        self._send_json({"output": CTX.adb.connect(host, port)})
+        host, port = remotes.resolve_target(self._need(b, "host"), b.get("port"), CTX.port)
+        if self._public_blocked(b, host, port):
+            return
+        out = CTX.adb.connect(host, port)
+        self._send_json({"ok": out.startswith(("connected", "already connected")), "output": out})
 
     def _api_disconnect(self):
-        b = self._json_body()
-        self._send_json({"output": CTX.adb.disconnect(b.get("serial", ""))})
+        self._send_json({"output": CTX.adb.disconnect(self._json_body().get("serial", ""))})
 
     def _api_tcpip(self):
         b = self._json_body()
-        serial = b.get("serial", "")
-        port = int(b.get("port", CTX.port))
-        ok = CTX.adb.tcpip(serial, port)
-        ip = CTX.adb.device_ip(serial) if ok else None
-        connected = ""
-        if ok and ip:
-            import time
+        serial, port = self._need(b, "serial"), remotes.check_port(b.get("port") or CTX.port)
+        # Checked before tcpip: that is the step that opens the port.
+        ip = CTX.adb.device_ip(serial)
+        if ip and self._public_blocked(b, ip, port):
+            return
+        if not ip:
+            raise ApiError("the device has no Wi-Fi or hotspot address; connect it to your network first")
+        ok, connected = CTX.adb.tcpip(serial, port), ""
+        if ok:
             time.sleep(2)
             connected = CTX.adb.connect(ip, port)
+            CTX.adb.wait_online(serial)  # switching makes USB authorize again too
         self._send_json({"ok": ok, "ip": ip, "connected": connected})
 
-    def _api_scan(self):
+    def _api_usb(self):
+        r = CTX.adb.run("-s", self._need(self._json_body(), "serial"), "usb", timeout=20)
+        if r.returncode != 0:
+            raise ApiError((r.stderr or r.stdout).strip() or "could not switch to USB")
+        self._send_json({"ok": True})
+
+    def _api_pair(self):
         b = self._json_body()
-        subnet = b.get("subnet", "").strip()
-        net = ipaddress.ip_network(subnet, strict=False) if subnet else default_subnet()
+        host, port = remotes.parse_target(self._need(b, "host"), default_port=0) \
+            if ":" in str(b.get("host")) else (None, None)
+        code = str(b.get("code", "")).strip()
+        if not host:
+            raise ApiError("enter the pairing address with its port, as shown on the phone")
+        if not (code.isascii() and code.isdigit() and len(code) == 6):
+            raise ApiError("the pairing code has 6 digits")
+        if self._public_blocked(b, host, port):
+            return
+        r = CTX.adb.run("pair", remotes.format_target(host, port), code, timeout=30)
+        out = (r.stdout + r.stderr).strip()
+        if "Successfully paired" not in out:
+            raise ApiError(out or "pairing failed")
+        self._send_json({"ok": True, "output": out})
+
+    def _api_scan(self):
+        subnet = str(self._json_body().get("subnet") or "").strip()
+        if CTX.demo:
+            return self._send_json({"hosts": ["192.168.1.24", "192.168.1.37"]})
+        try:
+            net = parse_subnet(subnet) if subnet else default_subnet()
+        except ValueError as e:
+            raise ApiError(f"invalid subnet: {e}") from None
         if not net:
-            return self._send_json({"error": "could not determine subnet"}, 400)
+            raise ApiError("could not determine subnet")
         self._send_json({"hosts": scan_subnet(net, CTX.port, quiet=True)})
+
+    def _api_saved(self):
+        saved = CTX.adb.saved if CTX.demo else {
+            n: remotes.format_target(*t) for n, t in remotes.load_remotes().items()}
+        self._send_json({"saved": [{"name": n, "target": t} for n, t in sorted(saved.items())]})
+
+    def _api_saved_add(self):
+        b = self._json_body()
+        name, target = self._need(b, "name", "target")
+        if CTX.demo:
+            CTX.adb.saved[name] = target
+        else:
+            remotes.add_remote(name, target, force=b.get("replace") is True)
+        self._send_json({"ok": True})
+
+    def _api_saved_remove(self):
+        name = self._need(self._json_body(), "name")
+        if CTX.demo:
+            CTX.adb.saved.pop(name, None)
+        else:
+            remotes.remove_remote(name)
+        self._send_json({"ok": True})
+
+    # -- status, settings, power ----------------------------------------------- #
+    def _api_overview(self):
+        self._send_json(device.overview(CTX.adb, self._need(self._query(), "serial")))
+
+    def _api_metrics(self):
+        self._send_json(device.metrics(CTX.adb, self._need(self._query(), "serial")))
+
+    def _api_processes(self):
+        self._send_json({"processes": device.processes(CTX.adb, self._need(self._query(), "serial"))})
+
+    def _api_toggle(self):
+        b = self._json_body()
+        serial, name = self._need(b, "serial", "name")
+        device.toggle(CTX.adb, serial, name, b.get("on") is True)
+        self._send_json({"ok": True})
+
+    def _api_reboot(self):
+        b = self._json_body()
+        device.reboot(CTX.adb, self._need(b, "serial"), str(b.get("mode") or ""))
+        self._send_json({"ok": True})
+
+    # -- screen --------------------------------------------------------------- #
+    def _api_screen(self):
+        q = self._query()
+        data = device.screenshot(CTX.adb, self._need(q, "serial"))
+        extra = {}
+        if q.get("download") == "1":
+            extra["Content_Disposition"] = _attachment(time.strftime("screenshot-%Y%m%d-%H%M%S.png"))
+        self._send_bytes(data, "image/png", **extra)
+
+    def _api_input(self):
+        b = self._json_body()
+        serial, kind = self._need(b, "serial", "kind")
+        try:
+            if kind == "key":
+                device.press(CTX.adb, serial, self._need(b, "key"))
+            elif kind == "tap":
+                device.tap(CTX.adb, serial, b["x"], b["y"])
+            elif kind == "swipe":
+                device.swipe(CTX.adb, serial, b["x"], b["y"], b["x2"], b["y2"], b.get("ms", 250))
+            elif kind == "text":
+                device.type_text(CTX.adb, serial, self._need(b, "text"))
+            else:
+                raise ApiError(f"unknown input: {kind!r}")
+        except (KeyError, TypeError, ValueError):
+            raise ApiError("bad coordinates") from None
+        self._send_json({"ok": True})
 
     def _api_mirror(self):
         b = self._json_body()
-        serial = b.get("serial", "")
-        if not serial:
-            return self._send_json({"error": "serial required"}, 400)
-        launch_scrcpy(CTX.scrcpy_path, serial, CTX.env)
+        serial = self._need(b, "serial")
+        if CTX.demo:
+            raise ApiError("mirroring needs a real device; this is demo mode")
+        try:
+            args = scrcpy_options(b.get("options") or {})
+        except (ValueError, TypeError, AttributeError) as e:
+            raise ApiError(str(e)) from None
+        err = start_error(launch_scrcpy(CTX.scrcpy_path, serial, CTX.env, args))
+        if err:
+            raise ApiError(err, 500)
         self._send_json({"ok": True})
 
+    # -- apps ------------------------------------------------------------------ #
     def _api_apps(self):
         q = self._query()
-        serial = q.get("serial", "")
-        system = q.get("system", "0") == "1"
-        self._send_json({"packages": apps_mod.list_packages(CTX.adb, serial, system)})
+        serial = self._need(q, "serial")
+        self._send_json({"packages": apps_mod.list_packages(CTX.adb, serial, q.get("system") == "1"),
+                         "disabled": device.disabled_packages(CTX.adb, serial)})
+
+    def _api_app(self):
+        self._send_json(device.app_details(CTX.adb, *self._need(self._query(), "serial", "package")))
+
+    def _api_app_action(self):
+        out = device.app_action(CTX.adb, *self._need(self._json_body(), "serial", "package", "action"))
+        self._send_json({"ok": True, "output": out})
+
+    def _api_apk(self):
+        """Download an installed app: one .apk, or a .apks archive of its splits."""
+        serial, package = self._need(self._query(), "serial", "package")
+        paths = device.apk_paths(CTX.adb, serial, package)
+        if not paths:
+            raise ApiError("no APK found for this app", 404)
+        if len(paths) == 1:
+            return self._send_file(serial, paths[0], f"{package}.apk")
+        with tempfile.TemporaryDirectory(prefix="adb-recon-apk-") as tmp:
+            archive = os.path.join(tmp, "app.apks")
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+                for p in paths:
+                    with z.open(p.rsplit("/", 1)[-1], "w", force_zip64=True) as out:
+                        for chunk in CTX.adb.stream_file(serial, p):
+                            out.write(chunk)
+            self._start(200, "application/octet-stream", os.path.getsize(archive),
+                        Content_Disposition=_attachment(f"{package}.apks"))
+            with open(archive, "rb") as f:
+                shutil.copyfileobj(f, self.wfile)
 
     def _api_uninstall(self):
-        b = self._json_body()
-        ok, output = apps_mod.uninstall(CTX.adb, b.get("serial", ""), b.get("package", ""))
+        ok, output = apps_mod.uninstall(CTX.adb, *self._need(self._json_body(), "serial", "package"))
         self._send_json({"ok": ok, "output": output})
+
+    def _upload_name(self, q, default):
+        name = q.get("name", "").replace("\\", "/").rsplit("/", 1)[-1]
+        return default if name in ("", ".", "..") else name
 
     def _api_install(self):
         q = self._query()
-        serial = q.get("serial", "")
-        name = os.path.basename(q.get("name", "upload.apk")) or "upload.apk"
-        data = self._read_body()
-        if not data:
-            return self._send_json({"error": "empty upload"}, 400)
-        tmpdir = tempfile.mkdtemp(prefix="adbrecon-apk-")
-        apk = os.path.join(tmpdir, name)
-        with open(apk, "wb") as f:
-            f.write(data)
-        try:
+        serial = self._need(q, "serial")
+        with tempfile.TemporaryDirectory(prefix="adb-recon-apk-") as tmp:
+            apk = os.path.join(tmp, self._upload_name(q, "upload.apk"))
+            self._save_body(apk)
             # install_smart handles a single .apk and bundle files (.xapk/.apks/.apkm)
             ok, output = apps_mod.install_smart(CTX.adb, serial, [apk])
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
         self._send_json({"ok": ok, "output": output})
 
     def _api_stage(self):
         q = self._query()
-        sid = q.get("session", "")
-        name = os.path.basename(q.get("name", "part.apk")) or "part.apk"
-        if not sid:
-            return self._send_json({"error": "session required"}, 400)
-        d = STAGE.get(sid)
-        if not d:
-            d = tempfile.mkdtemp(prefix="adbrecon-stage-")
-            STAGE[sid] = d
-        data = self._read_body()
-        if not data:
-            return self._send_json({"error": "empty part"}, 400)
-        with open(os.path.join(d, name), "wb") as f:
-            f.write(data)
+        sid = self._need(q, "session")
+        if sid not in STAGE:
+            STAGE[sid] = tempfile.mkdtemp(prefix="adb-recon-stage-")
+        self._save_body(os.path.join(STAGE[sid], self._upload_name(q, "part.apk")))
         self._send_json({"ok": True})
 
     def _api_install_staged(self):
         b = self._json_body()
-        serial = b.get("serial", "")
-        sid = b.get("session", "")
-        d = STAGE.pop(sid, None)
+        d = STAGE.pop(b.get("session", ""), None)
         if not d or not os.path.isdir(d):
-            return self._send_json({"error": "no staged upload for this session"}, 400)
-        paths = [os.path.join(d, n) for n in sorted(os.listdir(d))]
+            raise ApiError("no staged upload for this session")
         try:
-            ok, output = apps_mod.install_smart(CTX.adb, serial, paths)
+            paths = [os.path.join(d, n) for n in sorted(os.listdir(d))]
+            ok, output = apps_mod.install_smart(CTX.adb, self._need(b, "serial"), paths)
         finally:
             shutil.rmtree(d, ignore_errors=True)
         self._send_json({"ok": ok, "output": output})
 
+    # -- files ------------------------------------------------------------------ #
     def _api_ls(self):
         q = self._query()
-        serial = q.get("serial", "")
         path = q.get("path", "/sdcard")
-        entries, err = CTX.adb.list_dir(serial, path)
-        if err:
-            return self._send_json({"error": err, "path": path}, 400)
-        self._send_json({"path": path, "entries": entries})
+        self._send_json({"path": path, "entries": device.list_files(CTX.adb, self._need(q, "serial"), path)})
 
     def _api_gallery(self):
-        q = self._query()
-        serial = q.get("serial", "")
-        images = CTX.adb.find_images(serial, GALLERY_DIRS, IMAGE_EXTS)
+        images = CTX.adb.find_images(self._need(self._query(), "serial"), GALLERY_DIRS, IMAGE_EXTS)
         self._send_json({"images": images})
 
+    def _api_text(self):
+        self._send_json(device.read_text(CTX.adb, *self._need(self._query(), "serial", "path")))
+
     def _api_file(self):
-        import shlex
         q = self._query()
-        serial = q.get("serial", "")
-        path = q.get("path", "")
-        download = q.get("download", "0") == "1"
-        if not path:
-            return self._send_json({"error": "path required"}, 400)
-        data = CTX.adb.exec_out(serial, f"cat {shlex.quote(path)}", timeout=300)
+        serial, path = self._need(q, "serial", "path")
+        self._send_file(serial, path, None if q.get("download") != "1" else os.path.basename(path))
+
+    def _send_file(self, serial, path, filename):
+        err = CTX.adb.read_error(serial, path)
+        if err:
+            raise ApiError(err, 404)
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-        self._send_bytes(data, ctype, filename=os.path.basename(path) if download else None)
+        # Only plain images open in the page; anything else could be active content.
+        if filename is None and ctype not in INLINE_TYPES:
+            filename = os.path.basename(path)
+        extra = {"Content_Disposition": _attachment(filename)} if filename else {
+            "Cache_Control": "private, max-age=300"}
+        self._start(200, ctype, CTX.adb.file_size(serial, path) or None, **extra)
+        for chunk in CTX.adb.stream_file(serial, path):
+            self.wfile.write(chunk)
+
+    def _api_upload(self):
+        q = self._query()
+        serial, folder = self._need(q, "serial", "path")
+        name = self._upload_name(q, "")
+        if not name:
+            raise ApiError("name required")
+        with tempfile.TemporaryDirectory(prefix="adb-recon-up-") as tmp:
+            local = os.path.join(tmp, "upload")
+            self._save_body(local)
+            device.upload(CTX.adb, serial, local, folder.rstrip("/") + "/" + name)
+        self._send_json({"ok": True})
+
+    def _api_mkdir(self):
+        device.make_dir(CTX.adb, *self._need(self._json_body(), "serial", "path"))
+        self._send_json({"ok": True})
+
+    def _api_rename(self):
+        device.rename(CTX.adb, *self._need(self._json_body(), "serial", "path", "to"))
+        self._send_json({"ok": True})
+
+    def _api_delete(self):
+        device.delete(CTX.adb, *self._need(self._json_body(), "serial", "path"))
+        self._send_json({"ok": True})
+
+    # -- logs and terminal --------------------------------------------------------- #
+    def _api_logcat(self):
+        q = self._query()
+        try:
+            lines = int(q.get("lines", 400))
+        except ValueError:
+            raise ApiError("lines must be a number") from None
+        self._send_json({"entries": device.logcat(CTX.adb, self._need(q, "serial"), q.get("level", "I"), lines)})
+
+    def _api_logcat_clear(self):
+        device.clear_logcat(CTX.adb, self._need(self._json_body(), "serial"))
+        self._send_json({"ok": True})
+
+    def _api_shell(self):
+        serial, command = self._need(self._json_body(), "serial", "command")
+        r = CTX.adb.run("-s", serial, "shell", command, timeout=60)
+        self._send_json({"stdout": r.stdout[-MAX_JSON:], "stderr": r.stderr[-MAX_JSON:], "code": r.returncode})
+
+
+H = Handler
+GET_ROUTES = {
+    "/api/status": H._api_status, "/api/devices": H._api_devices, "/api/saved": H._api_saved,
+    "/api/overview": H._api_overview, "/api/metrics": H._api_metrics, "/api/processes": H._api_processes,
+    "/api/screen": H._api_screen, "/api/apps": H._api_apps, "/api/app": H._api_app, "/api/apk": H._api_apk,
+    "/api/ls": H._api_ls, "/api/gallery": H._api_gallery, "/api/file": H._api_file, "/api/text": H._api_text,
+    "/api/logcat": H._api_logcat,
+}
+POST_ROUTES = {
+    "/api/connect": H._api_connect, "/api/disconnect": H._api_disconnect, "/api/tcpip": H._api_tcpip,
+    "/api/usb": H._api_usb, "/api/pair": H._api_pair, "/api/scan": H._api_scan,
+    "/api/saved/add": H._api_saved_add, "/api/saved/remove": H._api_saved_remove,
+    "/api/toggle": H._api_toggle, "/api/reboot": H._api_reboot, "/api/input": H._api_input,
+    "/api/mirror": H._api_mirror, "/api/app/action": H._api_app_action, "/api/uninstall": H._api_uninstall,
+    "/api/install": H._api_install, "/api/stage": H._api_stage, "/api/install-staged": H._api_install_staged,
+    "/api/upload": H._api_upload, "/api/mkdir": H._api_mkdir, "/api/rename": H._api_rename,
+    "/api/delete": H._api_delete, "/api/logcat/clear": H._api_logcat_clear, "/api/shell": H._api_shell,
+}
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def serve(adb: Adb, scrcpy_path: str, env: dict, host: str = "127.0.0.1",
-          port: int = 8765, adb_port: int = ADB_PORT, open_browser: bool = True):
+          port: int = 8765, adb_port: int = ADB_PORT, open_browser: bool = True, demo: bool = False):
     global CTX
-    CTX = Context(adb=adb, scrcpy_path=scrcpy_path, env=env, port=adb_port)
-    httpd = ThreadingHTTPServer((host, port), Handler)
-    url = f"http://{host}:{port}/"
-    log(f"web UI running at {url}  (Ctrl+C to stop)")
+    token = "" if _is_loopback(host) else secrets.token_urlsafe(18)
+    CTX = Context(adb=adb, scrcpy_path=scrcpy_path, env=env, port=adb_port, bind_host=host,
+                  token=token, demo=demo)
+    try:
+        httpd = PanelServer((host, port), Handler)
+    except OSError as e:
+        die(f"cannot listen on {host}:{port} ({e}); is a panel already running? "
+            "Try another --port")
+    shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    url = f"http://{shown}:{port}/" + (f"?token={token}" if token else "")
+    log(f"dashboard running at {url}  (Ctrl+C to stop)")
+    if token:
+        log("reachable from other computers; anyone with this link controls your devices. "
+            "The connection is not encrypted, so use it only on a network you trust.")
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
@@ -291,269 +610,4 @@ def serve(adb: Adb, scrcpy_path: str, env: dict, host: str = "127.0.0.1",
     except KeyboardInterrupt:
         log("stopping web UI")
     finally:
-        httpd.shutdown()
-
-
-# --------------------------------------------------------------------------- #
-# embedded single-page frontend
-# --------------------------------------------------------------------------- #
-INDEX_HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>adb-recon control panel</title>
-<style>
-  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;
-        --accent:#2f81f7;--good:#3fb950;--bad:#f85149;--chip:#21262d;}
-  *{box-sizing:border-box}
-  body{margin:0;font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
-  header{display:flex;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--border);background:var(--panel)}
-  header h1{font-size:16px;margin:0;font-weight:600}
-  header .sub{color:var(--muted);font-size:12px}
-  .wrap{display:flex;min-height:calc(100vh - 53px)}
-  nav{width:190px;border-right:1px solid var(--border);padding:12px 8px;background:var(--panel)}
-  nav button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--fg);
-        padding:9px 12px;border-radius:7px;cursor:pointer;font-size:14px}
-  nav button:hover{background:var(--chip)}
-  nav button.active{background:var(--accent);color:#fff}
-  main{flex:1;padding:20px;overflow:auto}
-  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
-  select,input[type=text]{background:var(--chip);border:1px solid var(--border);color:var(--fg);
-        padding:8px 10px;border-radius:7px;font-size:14px}
-  button.btn{background:var(--accent);border:0;color:#fff;padding:8px 14px;border-radius:7px;cursor:pointer;font-size:14px}
-  button.btn.ghost{background:var(--chip);border:1px solid var(--border);color:var(--fg)}
-  button.btn.danger{background:var(--bad)}
-  button.btn:hover{opacity:.9}
-  .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:14px}
-  table{width:100%;border-collapse:collapse}
-  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);font-size:13px}
-  th{color:var(--muted);font-weight:600}
-  .chip{display:inline-block;padding:2px 8px;border-radius:20px;background:var(--chip);font-size:12px}
-  .chip.good{color:var(--good)} .chip.bad{color:var(--bad)}
-  .muted{color:var(--muted)}
-  .crumbs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
-  .crumbs a{color:var(--accent);cursor:pointer;text-decoration:none}
-  .files .item{display:flex;align-items:center;gap:10px;padding:8px 10px;border-bottom:1px solid var(--border);cursor:pointer}
-  .files .item:hover{background:var(--chip)}
-  .files .ic{width:20px;text-align:center}
-  .gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-  .gallery figure{margin:0;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden}
-  .gallery img{width:100%;height:150px;object-fit:cover;display:block;background:#000}
-  .gallery figcaption{padding:6px 8px;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  #toast{position:fixed;bottom:18px;right:18px;max-width:380px;background:var(--panel);border:1px solid var(--border);
-        border-left:4px solid var(--accent);border-radius:8px;padding:12px 14px;opacity:0;transform:translateY(10px);
-        transition:.25s;white-space:pre-wrap;font-size:13px}
-  #toast.show{opacity:1;transform:none}
-  #toast.err{border-left-color:var(--bad)} #toast.ok{border-left-color:var(--good)}
-  .hint{color:var(--muted);font-size:12px;margin-top:4px}
-  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.85);display:none;align-items:center;justify-content:center;z-index:50}
-  .overlay.show{display:flex} .overlay img{max-width:92vw;max-height:88vh}
-  .overlay .close{position:absolute;top:16px;right:22px;font-size:28px;color:#fff;cursor:pointer}
-  .drop{border:2px dashed var(--border);border-radius:10px;padding:26px;text-align:center;color:var(--muted)}
-  .drop.hover{border-color:var(--accent);color:var(--fg)}
-  .spin{display:inline-block;width:14px;height:14px;border:2px solid var(--muted);border-top-color:var(--accent);
-        border-radius:50%;animation:s .7s linear infinite;vertical-align:-2px}
-  @keyframes s{to{transform:rotate(360deg)}}
-</style>
-</head>
-<body>
-<header>
-  <h1>adb-recon</h1><span class="sub">device control panel</span>
-  <span style="flex:1"></span>
-  <span class="muted" id="devcount"></span>
-</header>
-<div class="wrap">
-  <nav>
-    <button data-tab="devices" class="active">Devices</button>
-    <button data-tab="files">Files</button>
-    <button data-tab="gallery">Gallery</button>
-    <button data-tab="apps">Apps</button>
-  </nav>
-  <main>
-    <div class="row">
-      <label class="muted">Device</label>
-      <select id="device"></select>
-      <button class="btn ghost" onclick="refreshDevices()">&#8635; Refresh</button>
-      <button class="btn ghost" onclick="mirror()">&#128250; Mirror</button>
-    </div>
-
-    <section id="tab-devices">
-      <div class="card">
-        <table><thead><tr><th>Serial</th><th>Model</th><th>Android</th><th>Link</th><th>State</th><th></th></tr></thead>
-        <tbody id="devtable"></tbody></table>
-      </div>
-      <div class="card">
-        <div class="row">
-          <input type="text" id="connhost" placeholder="192.168.1.50 (ip to connect)">
-          <button class="btn" onclick="connectHost()">adb connect</button>
-          <button class="btn ghost" onclick="enableTcpip()">Enable Wi-Fi (tcpip 5555) on selected USB device</button>
-        </div>
-        <div class="row">
-          <input type="text" id="subnet" placeholder="auto /24 — or 192.168.1.0/24">
-          <button class="btn ghost" onclick="scanNet()">Scan network for :5555</button>
-          <span id="scanout" class="muted"></span>
-        </div>
-        <p class="hint">Only connect to devices you own or are authorized to test. ADB still requires the device to have accepted this machine's key.</p>
-      </div>
-    </section>
-
-    <section id="tab-files" style="display:none">
-      <div class="card">
-        <div class="crumbs" id="crumbs"></div>
-        <div class="files" id="filelist"></div>
-      </div>
-    </section>
-
-    <section id="tab-gallery" style="display:none">
-      <div class="row"><button class="btn" onclick="loadGallery()">Load photos</button><span id="galinfo" class="muted"></span></div>
-      <div class="gallery" id="gallery"></div>
-    </section>
-
-    <section id="tab-apps" style="display:none">
-      <div class="card">
-        <div id="drop" class="drop">Drop an <b>.apk</b>, an app bundle (<b>.xapk / .apks / .apkm</b>), or <b>multiple split APKs</b> here &mdash;
-          or <label style="color:var(--accent);cursor:pointer">browse files<input type="file" id="apkfile" accept=".apk,.xapk,.apks,.apkm" multiple hidden></label>
-          &middot; <label style="color:var(--accent);cursor:pointer">select a folder of splits<input type="file" id="apkdir" webkitdirectory hidden></label></div>
-      </div>
-      <div class="card">
-        <div class="row">
-          <button class="btn ghost" onclick="loadApps()">List apps</button>
-          <label class="muted"><input type="checkbox" id="sysapps"> include system apps</label>
-          <input type="text" id="appfilter" placeholder="filter..." oninput="renderApps()">
-        </div>
-        <table><thead><tr><th>Package</th><th></th></tr></thead><tbody id="apptable"></tbody></table>
-      </div>
-    </section>
-  </main>
-</div>
-
-<div id="toast"></div>
-<div class="overlay" id="overlay" onclick="this.classList.remove('show')">
-  <span class="close">&times;</span><img id="overlayimg" src="">
-</div>
-
-<script>
-const $=s=>document.querySelector(s);
-let APPS=[];
-function dev(){return $('#device').value;}
-function toast(msg,kind){const t=$('#toast');t.textContent=msg;t.className='show '+(kind||'');setTimeout(()=>t.classList.remove('show'),4200);}
-async function api(path,opts){const r=await fetch(path,opts);const j=await r.json().catch(()=>({}));if(!r.ok||j.error){throw new Error(j.error||('HTTP '+r.status));}return j;}
-
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
-  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
-  b.classList.add('active');
-  ['devices','files','gallery','apps'].forEach(t=>$('#tab-'+t).style.display=(t===b.dataset.tab?'':'none'));
-  if(b.dataset.tab==='files')browse('/sdcard');
-});
-
-async function refreshDevices(){
-  try{
-    const {devices}=await api('/api/devices');
-    const sel=$('#device'),prev=sel.value;sel.innerHTML='';
-    devices.filter(d=>d.state==='device').forEach(d=>{
-      const o=document.createElement('option');o.value=d.serial;
-      o.textContent=d.serial+(d.model?'  ('+d.model+')':'');sel.appendChild(o);});
-    if([...sel.options].some(o=>o.value===prev))sel.value=prev;
-    $('#devcount').textContent=devices.length+' device(s)';
-    const tb=$('#devtable');tb.innerHTML='';
-    devices.forEach(d=>{
-      const tr=document.createElement('tr');
-      tr.innerHTML=`<td>${d.serial}</td><td>${d.model||'-'}</td><td>${d.android||'-'}</td>
-        <td><span class="chip">${d.wireless?'Wi-Fi':'USB'}</span></td>
-        <td><span class="chip ${d.state==='device'?'good':'bad'}">${d.state}</span></td>
-        <td>${d.wireless?`<button class="btn ghost" onclick="disconnect('${d.serial}')">disconnect</button>`:''}</td>`;
-      tb.appendChild(tr);});
-  }catch(e){toast(e.message,'err');}
-}
-async function connectHost(){const host=$('#connhost').value.trim();if(!host)return;
-  try{const j=await api('/api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host})});
-    toast(j.output,'ok');refreshDevices();}catch(e){toast(e.message,'err');}}
-async function disconnect(serial){try{const j=await api('/api/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast(j.output||'disconnected','ok');refreshDevices();}catch(e){toast(e.message,'err');}}
-async function enableTcpip(){const serial=dev();if(!serial)return toast('select a device','err');
-  toast('enabling tcpip...');try{const j=await api('/api/tcpip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});
-    toast(j.ok?('Wi-Fi debugging enabled; '+(j.connected||('ip '+j.ip))):'tcpip failed',j.ok?'ok':'err');refreshDevices();}catch(e){toast(e.message,'err');}}
-async function scanNet(){const subnet=$('#subnet').value.trim();$('#scanout').innerHTML='<span class="spin"></span> scanning...';
-  try{const j=await api('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subnet})});
-    if(!j.hosts.length){$('#scanout').textContent='no hosts with :5555 found';return;}
-    $('#scanout').innerHTML='<span class="spin"></span> found '+j.hosts.length+' host(s); connecting...';
-    const results=[];
-    for(const h of j.hosts){
-      try{const c=await api('/api/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:h})});results.push(c.output||(h+': connected'));}
-      catch(e){results.push(h+': '+e.message);}
-    }
-    $('#scanout').textContent='open :5555 -> '+j.hosts.join(', ');
-    toast(results.join('\n'),'ok');
-    await refreshDevices();
-  }catch(e){$('#scanout').textContent='';toast(e.message,'err');}}
-async function mirror(){const serial=dev();if(!serial)return toast('select a device','err');
-  try{await api('/api/mirror',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial})});toast('scrcpy launched','ok');}catch(e){toast(e.message,'err');}}
-
-// ---- files ----
-async function browse(path){const serial=dev();if(!serial)return;
-  try{const j=await api('/api/ls?serial='+encodeURIComponent(serial)+'&path='+encodeURIComponent(path));
-    const parts=j.path.split('/').filter(Boolean);let acc='';const cr=$('#crumbs');
-    cr.innerHTML='<a onclick="browse(\'/\')">/</a>';
-    parts.forEach(p=>{acc+='/'+p;const a=acc;cr.innerHTML+=' <a onclick="browse(\''+a+'\')">'+p+'</a> /';});
-    const fl=$('#filelist');fl.innerHTML='';
-    j.entries.forEach(e=>{const full=(j.path.endsWith('/')?j.path:j.path+'/')+e.name;
-      const row=document.createElement('div');row.className='item';
-      row.innerHTML=`<span class="ic">${e.is_dir?'&#128193;':'&#128196;'}</span><span style="flex:1">${e.name}</span>`+
-        (e.is_dir?'':`<button class="btn ghost" onclick="event.stopPropagation();dl('${full.replace(/'/g,"\\'")}')">download</button>`);
-      row.onclick=()=>{if(e.is_dir)browse(full);else view(full);};
-      fl.appendChild(row);});
-  }catch(e){toast(e.message,'err');}}
-function fileUrl(path,dl){return '/api/file?serial='+encodeURIComponent(dev())+'&path='+encodeURIComponent(path)+(dl?'&download=1':'');}
-function dl(path){window.open(fileUrl(path,true),'_blank');}
-function view(path){if(/\.(jpg|jpeg|png|gif|webp|bmp)$/i.test(path)){$('#overlayimg').src=fileUrl(path,false);$('#overlay').classList.add('show');}else{dl(path);}}
-
-// ---- gallery ----
-async function loadGallery(){const serial=dev();if(!serial)return toast('select a device','err');
-  $('#galinfo').innerHTML='<span class="spin"></span> searching DCIM/Pictures/Download...';
-  try{const j=await api('/api/gallery?serial='+encodeURIComponent(serial));
-    const g=$('#gallery');g.innerHTML='';$('#galinfo').textContent=j.images.length+' image(s)';
-    j.images.forEach(p=>{const fig=document.createElement('figure');
-      fig.innerHTML=`<img loading="lazy" src="${fileUrl(p,false)}" onclick="$('#overlayimg').src=this.src;$('#overlay').classList.add('show')"><figcaption>${p.split('/').pop()}</figcaption>`;
-      g.appendChild(fig);});
-  }catch(e){$('#galinfo').textContent='';toast(e.message,'err');}}
-
-// ---- apps ----
-async function loadApps(){const serial=dev();if(!serial)return toast('select a device','err');
-  try{const j=await api('/api/apps?serial='+encodeURIComponent(serial)+'&system='+($('#sysapps').checked?'1':'0'));APPS=j.packages;renderApps();}catch(e){toast(e.message,'err');}}
-function renderApps(){const f=$('#appfilter').value.toLowerCase();const tb=$('#apptable');tb.innerHTML='';
-  APPS.filter(p=>p.toLowerCase().includes(f)).forEach(p=>{const tr=document.createElement('tr');
-    tr.innerHTML=`<td>${p}</td><td style="text-align:right"><button class="btn danger" onclick="uninstall('${p}')">uninstall</button></td>`;tb.appendChild(tr);});}
-async function uninstall(pkg){if(!confirm('Uninstall '+pkg+' ?'))return;
-  try{const j=await api('/api/uninstall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial:dev(),package:pkg})});
-    toast(j.output,j.ok?'ok':'err');if(j.ok)loadApps();}catch(e){toast(e.message,'err');}}
-function newSession(){return Math.random().toString(36).slice(2)+Date.now().toString(36);}
-async function installFiles(fileList){const serial=dev();if(!serial)return toast('select a device','err');
-  const files=[...fileList];if(!files.length)return;
-  if(files.length===1){const f=files[0];toast('installing '+f.name+' ...');
-    try{const r=await fetch('/api/install?serial='+encodeURIComponent(serial)+'&name='+encodeURIComponent(f.name),
-      {method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});
-      const j=await r.json();toast(j.output||j.error,j.ok?'ok':'err');if(j.ok)loadApps();}catch(e){toast(e.message,'err');}
-    return;}
-  // multiple split APKs -> stage each, then install together
-  const session=newSession();toast('uploading '+files.length+' parts...');
-  try{for(const f of files){
-      await fetch('/api/stage?session='+encodeURIComponent(session)+'&name='+encodeURIComponent(f.name),
-        {method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});}
-    toast('installing '+files.length+' split APKs...');
-    const j=await api('/api/install-staged',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serial,session})});
-    toast(j.output||'done',j.ok?'ok':'err');if(j.ok)loadApps();}catch(e){toast(e.message,'err');}}
-const drop=$('#drop');
-['dragover','dragenter'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('hover');}));
-['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('hover');}));
-drop.addEventListener('drop',e=>{if(e.dataTransfer.files.length)installFiles(e.dataTransfer.files);});
-$('#apkfile').addEventListener('change',e=>{if(e.target.files.length)installFiles(e.target.files);});
-$('#apkdir').addEventListener('change',e=>{
-  const picked=[...e.target.files].filter(f=>/\.(apk|xapk|apks|apkm)$/i.test(f.name));
-  if(!picked.length)return toast('no .apk / bundle files found in that folder','err');
-  installFiles(picked);});
-
-refreshDevices();
-</script>
-</body>
-</html>
-"""
+        httpd.server_close()

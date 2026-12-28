@@ -15,5 +15,6 @@ foreach ($c in @("python", "py", "python3")) {
 }
 if (-not $py) { Write-Error "Python 3.8+ not found. Install it from python.org."; exit 1 }
 
+$env:PYTHONPATH = "$here;$env:PYTHONPATH"
 if ($py -eq "py") { & $py -3 -m adbrecon @args } else { & $py -m adbrecon @args }
 exit $LASTEXITCODE

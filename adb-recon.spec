@@ -1,6 +1,6 @@
 # PyInstaller spec for adb-recon -> a single self-contained executable.
 # Build:  pyinstaller adb-recon.spec   (output in ./dist)
-# The embedded web UI is pure Python strings, so no data files are needed.
+# The dashboard front end in adbrecon/static is bundled as data.
 
 block_cipher = None
 
@@ -8,11 +8,11 @@ a = Analysis(
     ['adb_recon.py'],
     pathex=['.'],
     binaries=[],
-    datas=[],
+    datas=[('adbrecon/static', 'adbrecon/static')],
     hiddenimports=[
         'adbrecon', 'adbrecon.cli', 'adbrecon.core', 'adbrecon.acquire',
         'adbrecon.apps', 'adbrecon.scan', 'adbrecon.mirror', 'adbrecon.webui',
-        'adbrecon.util',
+        'adbrecon.util', 'adbrecon.remotes', 'adbrecon.device', 'adbrecon.demo',
     ],
     hookspath=[],
     runtime_hooks=[],
