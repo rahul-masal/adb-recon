@@ -583,7 +583,7 @@ async function report(root) {
 // ---- connections -----------------------------------------------------------------------------
 async function devices(root) {
   const host = h('input', {placeholder: '192.168.1.24:5555 or a saved name'}), saveAs = h('input', {placeholder: 'Optional'}), savedBox = h('div'), found = h('div'), table = h('div', {class: 'scroll'});
-  const pairHost = h('input', {placeholder: '192.168.1.24:37123'}), pairCode = h('input', {placeholder: '6 digits', inputMode: 'numeric', maxLength: 6}), subnet = h('input', {placeholder: 'Automatic, or 192.168.1.0/24'});
+  const subnet = h('input', {placeholder: 'Automatic, or 192.168.1.0/24'});
   const connect = async target => { const r = await guarded('connect', {host: target}); toast(r.output, r.ok ? 'good' : 'bad'); await refreshDevices(); draw(); return r.ok; };
   function draw() {
     table.replaceChildren(S.devices.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Device'), h('th', {}, 'Serial or address'), h('th', {class: 'hide-s'}, 'Android'), h('th', {}, 'Link'), h('th', {}, 'State'), h('th', {}, h('span', {class: 'sr'}, 'Actions')))), h('tbody', {}, S.devices.map(d => h('tr', {},
@@ -599,6 +599,43 @@ async function devices(root) {
     savedBox.replaceChildren(list.length ? h('table', {}, h('tbody', {}, list.map(d => h('tr', {}, h('td', {}, h('strong', {}, d.name)), h('td', {class: 'mono'}, d.target), h('td', {class: 'actions'}, btn('Connect', act(() => connect(d.name))), iconBtn('Forget ' + d.name, 'trash', act(async () => { if (!await ask(`Forget ${d.name}?`, 'You can add it again later.', 'Forget', true)) return; await post('saved/remove', {name: d.name}); await saved(); }))))))) : h('p', {class: 'muted'}, 'Name an address when you connect and it will be kept here.'));
   }
   const onSubmit = fn => e => { e.preventDefault(); act(fn)({currentTarget: e.submitter}); };
+  // Wireless debugging shows two different ports: a pairing port in the pop-up, and a
+  // separate connection port on the main screen. Pair with the first, connect with the second.
+  function pairCard() {
+    const addr = h('input', {placeholder: '192.168.1.24:37123', autocomplete: 'off'});
+    const code = h('input', {placeholder: '000000', inputMode: 'numeric', maxLength: 6, autocomplete: 'off'});
+    const port = h('input', {placeholder: 'e.g. 42133', inputMode: 'numeric', autocomplete: 'off'});
+    const name = h('input', {placeholder: 'Optional'});
+    const body = h('div');
+    let ip = '';
+    const steps = h('ol', {class: 'steps'},
+      h('li', {}, 'On the phone, open ', h('strong', {}, 'Settings \u2192 Developer options \u2192 Wireless debugging'), ' and turn it on.'),
+      h('li', {}, 'Tap ', h('strong', {}, 'Pair device with pairing code'), '.'),
+      h('li', {}, 'Enter the IP address, port and 6-digit code it shows, below.'));
+    const stepPair = () => h('form', {class: 'row top', onsubmit: onSubmit(async () => {
+      const target = addr.value.trim();
+      await guarded('pair', {host: target, code: code.value.trim()});
+      ip = target.replace(/:\d+$/, '');
+      code.value = '';
+      toast('Paired. Now add the connection port.', 'good');
+      body.replaceChildren(stepConnect());
+      port.focus();
+    })}, field('IP address & port', addr, 'fill'), field('Code', code), h('button', {class: 'btn primary'}, 'Pair'));
+    const stepConnect = () => h('div', {class: 'stack'},
+      h('div', {}, h('span', {class: 'badge good'}, '\u2713 Paired with ' + ip)),
+      h('p', {class: 'muted small'}, 'Back on the main Wireless debugging screen, read the ', h('strong', {}, 'IP address & Port'), ' shown there \u2014 that port is not the pairing port \u2014 and enter the port here.'),
+      h('form', {class: 'row top', onsubmit: onSubmit(async () => {
+        const p = port.value.trim();
+        if (!/^\d+$/.test(p)) throw new Error('Enter the port number from the Wireless debugging screen');
+        const target = ip + ':' + p, as = name.value.trim();
+        if (await connect(target) && as) { await post('saved/add', {name: as, target}); name.value = ''; await saved(); }
+      })}, field('Connection port', port), field('Save as', name), h('button', {class: 'btn primary'}, 'Connect')),
+      h('div', {}, btn('Pair a different device', () => { addr.value = ''; body.replaceChildren(stepPair()); }, {cls: 'ghost'})));
+    body.append(stepPair());
+    return h('section', {class: 'card'}, h('h2', {}, 'Pair over Wi-Fi'),
+      h('p', {class: 'muted small'}, 'No cable needed, on Android 11 and later. You pair once; the phone then remembers this computer.'),
+      steps, body);
+  }
   root.append(h('section', {class: 'card flush'}, table), h('div', {class: 'cols'},
     h('section', {class: 'card'}, h('h2', {}, 'Connect over the network'), h('form', {class: 'row top', onsubmit: onSubmit(async () => {
       const target = host.value.trim(), name = saveAs.value.trim();
@@ -606,7 +643,7 @@ async function devices(root) {
       if (await connect(target) && name) { await post('saved/add', {name, target}); saveAs.value = ''; await saved(); }
     })}, field('Address', host, 'fill'), field('Save as', saveAs), h('button', {class: 'btn primary'}, 'Connect'))),
     h('section', {class: 'card'}, h('h2', {}, 'Saved devices'), savedBox),
-    h('section', {class: 'card'}, h('h2', {}, 'Pair without a cable'), h('p', {class: 'muted small'}, 'On Android 11 or later: Developer options, Wireless debugging, Pair device with pairing code.'), h('br'), h('form', {class: 'row top', onsubmit: onSubmit(async () => { toast((await guarded('pair', {host: pairHost.value.trim(), code: pairCode.value.trim()})).output + '\nNow connect using the address on the Wireless debugging screen.', 'good'); })}, field('Pairing address', pairHost, 'fill'), field('Code', pairCode), h('button', {class: 'btn'}, 'Pair'))),
+    pairCard(),
     h('section', {class: 'card'}, h('h2', {}, 'Find devices on this network'), h('p', {class: 'muted small'}, 'Looks for open adb ports. Nothing is connected until you choose it.'), h('br'), h('form', {class: 'row top', onsubmit: onSubmit(async () => {
       found.replaceChildren(h('p', {class: 'muted'}, 'Scanning…'));
       try { const {hosts} = await post('scan', {subnet: subnet.value.trim()}); found.replaceChildren(hosts.length ? h('table', {}, h('tbody', {}, hosts.map(x => h('tr', {}, h('td', {class: 'mono'}, x), h('td', {class: 'actions'}, btn('Connect', act(async () => { if (await ask(`Connect to ${x}?`, 'Only connect to devices you own or are allowed to test.', 'Connect')) await connect(x); }))))))) : h('p', {class: 'muted'}, 'No devices with an open adb port were found.')); } catch (e) { found.replaceChildren(); throw e; }
